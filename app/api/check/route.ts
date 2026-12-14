@@ -1,148 +1,48 @@
-import { NextRequest, NextResponse } from 'next/server'
-import dns from 'dns'
-import { CheckResult, GeoInfo, XtreamServerInfo, XtreamUserInfo } from '@/lib/types'
+import { NextRequest, NextResponse } from "next/server"
+import type { CheckResult } from "@/lib/types"
+import { buildPlayerApiUrl, classifyPlayerApiResponse, normalizeServerUrl } from "@/lib/xtream"
+import { NetworkError, fetchText, geolocate, resolveHost } from "@/lib/server/net"
 
-export const runtime = 'nodejs'
+export const maxDuration = 20
 
-async function resolveHostname(hostname: string): Promise<string | undefined> {
-  try {
-    const addresses = await dns.promises.resolve4(hostname)
-    return addresses[0]
-  } catch {
-    return undefined
-  }
-}
+const IPTV_TIMEOUT_MS = 10_000
 
-async function fetchGeoInfo(ip: string): Promise<GeoInfo | undefined> {
-  try {
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 3000)
-    const response = await fetch(
-      `http://ip-api.com/json/${ip}?fields=country,countryCode,city,isp,org,as,query`,
-      { signal: controller.signal }
-    )
-    clearTimeout(timeout)
-    const data = await response.json()
-    return {
-      ip: data.query,
-      country: data.country,
-      countryCode: data.countryCode,
-      city: data.city,
-      isp: data.isp,
-      org: data.org,
-      as: data.as,
-    }
-  } catch {
-    return undefined
-  }
-}
-
-async function fetchDnsAndGeo(
-  hostname: string
-): Promise<{ resolvedIp: string | undefined; geoInfo: GeoInfo | undefined }> {
-  const resolvedIp = await resolveHostname(hostname)
-  if (!resolvedIp) {
-    return { resolvedIp: undefined, geoInfo: undefined }
-  }
-  const geoInfo = await fetchGeoInfo(resolvedIp)
-  return { resolvedIp, geoInfo }
-}
-
-async function fetchIptv(
-  serverUrl: string,
-  username: string,
-  password: string
-): Promise<{ userInfo: XtreamUserInfo; serverInfo: XtreamServerInfo } | null> {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), 10000)
-  try {
-    const response = await fetch(
-      `${serverUrl}/player_api.php?username=${username}&password=${password}`,
-      { signal: controller.signal }
-    )
-    clearTimeout(timeout)
-    const data = await response.json()
-    return {
-      userInfo: data.user_info,
-      serverInfo: data.server_info,
-    }
-  } finally {
-    clearTimeout(timeout)
-  }
-}
-
-export async function POST(request: NextRequest): Promise<NextResponse> {
-  let body: { serverUrl?: string; username?: string; password?: string }
-
+export async function POST(request: NextRequest): Promise<NextResponse<CheckResult>> {
+  let body: { serverUrl?: unknown; username?: unknown; password?: unknown }
   try {
     body = await request.json()
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
+    return NextResponse.json(inputError("Invalid JSON body."), { status: 400 })
   }
 
-  const { serverUrl, username, password } = body
-
+  const username = typeof body.username === "string" ? body.username.trim() : ""
+  const password = typeof body.password === "string" ? body.password.trim() : ""
+  const serverUrl = typeof body.serverUrl === "string" ? normalizeServerUrl(body.serverUrl) : null
   if (!serverUrl || !username || !password) {
-    return NextResponse.json(
-      { error: 'serverUrl, username, and password are required' },
-      { status: 400 }
-    )
+    return NextResponse.json(inputError("A valid server URL, username and password are required."), { status: 400 })
   }
 
-  let hostname: string
+  const hostname = new URL(serverUrl).hostname
+  const networkPromise = (async () => {
+    const ip = await resolveHost(hostname)
+    const geo = ip ? (await geolocate([ip])).get(ip) : undefined
+    return { resolvedIp: ip, geoInfo: geo }
+  })()
+
+  let result: CheckResult
   try {
-    hostname = new URL(serverUrl).hostname
-  } catch {
-    return NextResponse.json({ error: 'Invalid serverUrl' }, { status: 400 })
+    const answer = await fetchText(buildPlayerApiUrl(serverUrl, username, password), IPTV_TIMEOUT_MS)
+    const c = classifyPlayerApiResponse(answer.status, answer.text)
+    result = { ...c, serverUrl, httpStatus: answer.status, serverResponseMs: answer.ms }
+  } catch (err) {
+    const e = err instanceof NetworkError ? err : new NetworkError("ERR_NETWORK", String(err))
+    result = { status: "unreachable", serverUrl, errorCode: e.code, errorMessage: e.message }
   }
 
-  const [iptvResult, networkResult] = await Promise.allSettled([
-    fetchIptv(serverUrl, username, password),
-    fetchDnsAndGeo(hostname),
-  ])
+  const network = await networkPromise
+  return NextResponse.json({ ...result, ...network })
+}
 
-  const network =
-    networkResult.status === 'fulfilled'
-      ? networkResult.value
-      : { resolvedIp: undefined, geoInfo: undefined }
-
-  if (iptvResult.status === 'rejected') {
-    const result: CheckResult = {
-      status: 'unreachable',
-      errorMessage: iptvResult.reason instanceof Error ? iptvResult.reason.message : String(iptvResult.reason),
-    }
-    return NextResponse.json(result)
-  }
-
-  const iptv = iptvResult.value
-
-  if (!iptv || !iptv.userInfo) {
-    const result: CheckResult = {
-      status: 'error',
-      errorMessage: 'Unexpected response format from server',
-      resolvedIp: network.resolvedIp,
-      geoInfo: network.geoInfo,
-    }
-    return NextResponse.json(result)
-  }
-
-  if (iptv.userInfo.auth === 0) {
-    const result: CheckResult = {
-      status: 'invalid_credentials',
-      userInfo: iptv.userInfo,
-      serverInfo: iptv.serverInfo,
-      resolvedIp: network.resolvedIp,
-      geoInfo: network.geoInfo,
-    }
-    return NextResponse.json(result)
-  }
-
-  const result: CheckResult = {
-    status: 'valid',
-    userInfo: iptv.userInfo,
-    serverInfo: iptv.serverInfo,
-    resolvedIp: network.resolvedIp,
-    geoInfo: network.geoInfo,
-  }
-  return NextResponse.json(result)
+function inputError(message: string): CheckResult {
+  return { status: "error", errorCode: "ERR_INPUT", errorMessage: message }
 }

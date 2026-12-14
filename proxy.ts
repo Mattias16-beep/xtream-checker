@@ -1,61 +1,49 @@
 import { NextRequest, NextResponse } from "next/server"
 
-const LIMIT = 10
+// Best-effort rate limit, per IP, on every API route.
+// The counter lives in the memory of one server instance: on Vercel several
+// instances can run at once and each restarts empty, so this only stops bursts.
+const LIMIT = 60
 const WINDOW_MS = 60_000
 
-interface WindowEntry {
-  timestamps: number[]
-}
+const hits = new Map<string, number[]>()
+let lastSweep = 0
 
-const store = new Map<string, WindowEntry>()
+function sweep(now: number) {
+  if (now - lastSweep < WINDOW_MS) return
+  lastSweep = now
+  for (const [ip, times] of hits) {
+    if (times[times.length - 1] <= now - WINDOW_MS) hits.delete(ip)
+  }
+}
 
 export function proxy(request: NextRequest) {
   const ip =
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
     request.headers.get("x-real-ip") ??
+    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
     "unknown"
 
   const now = Date.now()
-  const windowStart = now - WINDOW_MS
+  sweep(now)
+  const times = (hits.get(ip) ?? []).filter((t) => t > now - WINDOW_MS)
 
-  const entry = store.get(ip) ?? { timestamps: [] }
-  entry.timestamps = entry.timestamps.filter((t) => t > windowStart)
-
-  const remaining = LIMIT - entry.timestamps.length
-
-  if (remaining <= 0) {
-    const oldest = entry.timestamps[0]
-    const resetAt = oldest + WINDOW_MS
-    const retryAfter = Math.ceil((resetAt - now) / 1000)
-
+  if (times.length >= LIMIT) {
+    const retryAfter = Math.max(1, Math.ceil((times[0] + WINDOW_MS - now) / 1000))
     return NextResponse.json(
       {
-        error: "Too many requests. Please wait before trying again.",
+        status: "rate_limited",
+        errorMessage: `Too many requests. Try again in ${retryAfter} s.`,
         retryAfter,
       },
-      {
-        status: 429,
-        headers: {
-          "Retry-After": String(retryAfter),
-          "X-RateLimit-Limit": String(LIMIT),
-          "X-RateLimit-Remaining": "0",
-          "X-RateLimit-Reset": String(Math.ceil(resetAt / 1000)),
-        },
-      }
+      { status: 429, headers: { "Retry-After": String(retryAfter) } }
     )
   }
 
-  entry.timestamps.push(now)
-  store.set(ip, entry)
-
-  const resetAt = entry.timestamps[0] + WINDOW_MS
-  const response = NextResponse.next()
-  response.headers.set("X-RateLimit-Limit", String(LIMIT))
-  response.headers.set("X-RateLimit-Remaining", String(remaining - 1))
-  response.headers.set("X-RateLimit-Reset", String(Math.ceil(resetAt / 1000)))
-  return response
+  times.push(now)
+  hits.set(ip, times)
+  return NextResponse.next()
 }
 
 export const config = {
-  matcher: ["/api/check"],
+  matcher: ["/api/:path*"],
 }

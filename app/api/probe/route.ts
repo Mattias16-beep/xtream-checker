@@ -1,83 +1,35 @@
-import { NextRequest, NextResponse } from "next/server";
-import dns from "dns";
-import { GeoInfo } from "@/lib/types";
+import { NextRequest, NextResponse } from "next/server"
+import type { ProbeResult } from "@/lib/types"
+import { normalizeServerUrl } from "@/lib/xtream"
+import { geolocate, resolveHost } from "@/lib/server/net"
 
-export const runtime = "nodejs";
+export const maxDuration = 20
 
-interface ProbeResult {
-  input: string;
-  hostname: string;
-  resolvedIp?: string;
-  geoInfo?: GeoInfo;
-  error?: string;
-}
+const MAX_TARGETS = 20
 
-function extractHostname(target: string): string {
+export async function POST(request: NextRequest) {
+  let targets: unknown
   try {
-    return new URL(target).hostname;
+    targets = (await request.json()).targets
   } catch {
-    return target.replace(/^https?:\/\//i, "").split("/")[0];
+    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 })
   }
-}
-
-async function probeTarget(target: string): Promise<ProbeResult> {
-  const hostname = extractHostname(target);
-
-  let resolvedIp: string | undefined;
-  try {
-    const addresses = await dns.promises.resolve4(hostname);
-    resolvedIp = addresses[0];
-  } catch (err) {
-    return { input: target, hostname, error: (err as Error).message };
+  if (!Array.isArray(targets) || targets.length === 0 || targets.length > MAX_TARGETS) {
+    return NextResponse.json({ error: `targets must be a list of 1 to ${MAX_TARGETS} entries.` }, { status: 400 })
   }
 
-  let geoInfo: GeoInfo | undefined;
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
-    const res = await fetch(
-      `http://ip-api.com/json/${resolvedIp}?fields=country,countryCode,city,isp,org,as,query`,
-      { signal: controller.signal }
-    );
-    clearTimeout(timer);
-    const data = await res.json();
-    geoInfo = {
-      ip: data.query,
-      country: data.country,
-      countryCode: data.countryCode,
-      city: data.city,
-      isp: data.isp,
-      org: data.org,
-      as: data.as,
-    };
-  } catch {
-    // geo fetch failed — still return what we have
-  }
+  const resolved: ProbeResult[] = await Promise.all(
+    targets.map(async (input): Promise<ProbeResult> => {
+      const text = String(input)
+      const serverUrl = normalizeServerUrl(text)
+      if (!serverUrl) return { input: text, error: "Not a valid URL, domain or IP." }
+      const hostname = new URL(serverUrl).hostname
+      const resolvedIp = await resolveHost(hostname)
+      if (!resolvedIp) return { input: text, serverUrl, hostname, error: "The domain name does not resolve (DNS)." }
+      return { input: text, serverUrl, hostname, resolvedIp }
+    })
+  )
 
-  return { input: target, hostname, resolvedIp, geoInfo };
-}
-
-export async function POST(req: NextRequest) {
-  const body = await req.json();
-  const targets: string[] = body.targets;
-
-  if (!Array.isArray(targets) || targets.length > 20) {
-    return NextResponse.json(
-      { error: "targets must be an array of at most 20 entries" },
-      { status: 400 }
-    );
-  }
-
-  const settled = await Promise.allSettled(targets.map(probeTarget));
-
-  const results: ProbeResult[] = settled.map((result, i) => {
-    if (result.status === "fulfilled") return result.value;
-    return {
-      input: targets[i],
-      hostname: extractHostname(targets[i]),
-      error: result.reason?.message ?? "Unknown error",
-    };
-  });
-
-  return NextResponse.json(results);
+  const geo = await geolocate(resolved.flatMap((r) => (r.resolvedIp ? [r.resolvedIp] : [])))
+  return NextResponse.json(resolved.map((r) => (r.resolvedIp ? { ...r, geoInfo: geo.get(r.resolvedIp) } : r)))
 }

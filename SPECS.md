@@ -18,12 +18,12 @@ L'outil est un vérificateur technique neutre — il ne stocke ni ne redistribue
 
 | Couche | Choix |
 |---|---|
-| Framework | Next.js 14+ (App Router) |
+| Framework | Next.js 16 (App Router) |
 | Langage | TypeScript |
 | Styling | Tailwind CSS |
 | Composants UI | shadcn/ui |
 | Proxy CORS | Vercel API Route (Route Handler) |
-| Rate limiting | Vercel Middleware — limite par IP |
+| Rate limiting | `proxy.ts` (ex-Middleware) — limite par IP |
 | Persistance | `localStorage` côté client uniquement |
 | Hébergement | Vercel |
 | Versioning | GitHub |
@@ -47,137 +47,120 @@ L'outil est un vérificateur technique neutre — il ne stocke ni ne redistribue
 
 ### 3.2 Logique de vérification
 
-L'appel transite par un Vercel Route Handler (proxy) pour contourner le CORS.
+L'appel transite par un Route Handler (`/api/check`) pour contourner le CORS.
 
 ```
-Backend → GET {server_url}/player_api.php?username={u}&password={p}
+Backend → GET {server_url}/player_api.php?username={u}&password={p}   (paramètres encodés)
 ```
 
-Timeout : **10 secondes** côté proxy.
+- URL du serveur normalisée (`domain.com:8080`, `/` final, chemin → `http://domain.com:8080`)
+- Timeout : **10 secondes**
+- Logique pure dans `lib/xtream.ts` (`classifyPlayerApiResponse`), couverte par `tests/`
 
 Arbre de décision :
 ```
 Réponse reçue ?
-├── Non (timeout / erreur réseau) → ❌ Server unreachable
+├── Non → unreachable (ERR_TIMEOUT / ERR_DNS / ERR_REFUSED / ERR_NETWORK)
 └── Oui
-    └── user_info.auth == 1 ?
-        ├── Non → ⚠️ Invalid credentials
-        └── Oui → ✅ Valid subscription
+    ├── JSON avec user_info
+    │   ├── Number(auth) == 1 → valid (puis état du compte : active / expired / banned / disabled)
+    │   └── sinon → invalid_credentials
+    ├── HTTP 401 → invalid_credentials
+    ├── HTTP 403 / autre ≥ 400 → bad_response (serveur en ligne, ex. IP datacenter bloquée)
+    └── 200 non-Xtream (HTML, vide…) → bad_response avec extrait
 ```
+
+Le mot de passe est retiré de `user_info` avant d'être renvoyé au navigateur.
 
 ### 3.3 Affichage des résultats
 
-**Cas valide — données extraites de la réponse API :**
-- Expiration date (`exp_date` — timestamp Unix → date lisible)
-- Status (`Active` / `Expired` / `Banned`)
-- Max connections autorisées
-- Formats supportés (ex. m3u, Enigma2)
-- Type de compte
+- Verdict avec code couleur ; un compte valide mais expiré / banni n'est **pas** affiché en vert
+- Abonnement : expiration (+ jours restants), connexions utilisées / max, essai, formats, création, fuseau du serveur
+- Serveur : IP, localisation, hébergeur, ASN, temps de réponse depuis le datacenter du checker (étiqueté comme tel)
+- Catalogue à la demande (`/api/catalog`) : nombre de chaînes / films / séries et catégories, comptés en streaming
+- Liens M3U et EPG (XMLTV)
 
-**Cas invalide / mort :** message d'erreur explicite avec code (ex. `ERR_TIMEOUT`, `ERR_AUTH`).
+### 3.4 Historique
 
-### 3.4 Historique des vérifications
+- `localStorage`, clé `xc-history-v2`, 30 entrées max ; l'ancienne clé `xc-history` est migrée puis supprimée
+- Aucun mot de passe dans l'historique
+- Bouton « Check again » : relance directement si le mot de passe en cours correspond au même username
 
-- Stocké en `localStorage`, clé `xc-history`
-- 20 entrées maximum (FIFO)
-- Chaque entrée contient : host, username, statut, timestamp
-- **Le mot de passe n'est pas persisté**
-- Possibilité de vider l'historique
-- Clic sur une entrée → pré-remplissage du formulaire (sans le password)
+### 3.5 Identifiants
 
-### 3.5 Diagnostics réseau (connexion valide uniquement)
+Choix assumé (projet privé) : username, password et serveur restent en `localStorage` (`xc-credentials`) pour éviter de les retaper. Champ password masqué avec bouton afficher/masquer.
 
-#### Your Latency — client-side
-- Exécuté depuis le **browser** (ta connexion réelle vers le serveur IPTV)
-- `fetch(serverUrl, { method: 'HEAD', mode: 'no-cors', cache: 'no-store' })` chronométré avec `performance.now()`
-- Mesure le round-trip réel : **toi → serveur IPTV**
-- Seuils d'affichage :
-  - 🟢 `< 100 ms` — Excellent
-  - 🟠 `100–300 ms` — Acceptable
-  - 🔴 `> 300 ms` — High latency
-- Fallback : si le browser zerou le timing cross-origin (restriction sécurité), afficher `N/A`
+### 3.6 Latence
 
-#### DNS Resolution + Géolocalisation — server-side
-- Exécuté côté **Vercel** (nécessite un proxy, impossible depuis le browser)
-- `dns.resolve4(hostname)` → IP v4 réelle
-- Appel `ip-api.com/json/{ip}` → géolocalisation et hébergeur
-- Timeout : **3 secondes** (non bloquant)
-- Données affichées :
+#### Navigateur
+- Requête de chauffe (DNS + TCP), puis 6 `HEAD no-cors` chronométrés → médiane, min, max, gigue, perte
+- Seuils : 🟢 `< 100 ms` · 🟠 `100–300 ms` · 🔴 `> 300 ms`
+- **Limite** : depuis une page HTTPS, le navigateur bloque les serveurs `http://` (mixed content). Détecté avant la mesure → message explicite + commande CLI. Fonctionne en local (`npm run dev`)
+- En bulk : mesures après les checks, un serveur à la fois
 
-| Champ | Exemple |
-|---|---|
-| IP | `51.178.24.44` |
-| Pays | 🇫🇷 France |
-| Ville | Paris |
-| ISP / Hébergeur | OVH SAS |
-| ASN | AS16276 |
+#### CLI (`npm run latency`)
+- Node ≥ 22.18, importe `lib/xtream.ts` directement
+- DNS, connexions TCP ×N (≈ ping), gigue, perte, vérification du login, et avec `--stream` téléchargement d'une chaîne live (débit, temps au premier octet, coupures > 1 s)
 
-#### Flux d'exécution
-```
-Résultat auth = valide
-├── [Client] fetch HEAD chrono → Your Latency
-└── [Serveur] DNS resolve → IP → ip-api.com → Géoloc + Hébergeur
-```
+#### DNS + géolocalisation (serveur)
+- `dns.lookup` (les IP sont acceptées telles quelles), ip-api.com en lot avec cache 1 h, timeout 3 s
 
-### 3.6 Rate limiting
+### 3.7 Rate limiting
 
-- Vercel Middleware : max **10 requêtes / minute / IP** sur la route `/api/check`
-- Réponse `429 Too Many Requests` avec message clair en cas de dépassement
+- `proxy.ts` (ex-middleware) : **60 requêtes / minute / IP** sur `/api/*`
+- Compteur en mémoire par instance : protège des rafales, pas plus
+- Le bulk attend et réessaie sur 429
 
 ---
 
 ## 4. Interface utilisateur
 
-- Langue : **anglais**
-- Design : sombre (dark mode par défaut), minimaliste
-- Responsive : mobile-first
-- États visuels :
-  - Loading : spinner pendant la vérification
-  - Succès : badge vert + card résultat
-  - Erreur auth : badge orange
-  - Serveur mort : badge rouge
-  - Rate limit : message spécifique
+- Langue : **anglais** ; dark mode
+- Palette « panneau d'instrument » bleu ardoise, IBM Plex Sans + IBM Plex Mono (chiffres, IP, URL)
+- Élément central : le compteur de latence (médiane en grand + une barre par mesure)
+- Onglets : Check (un serveur / plusieurs / coller un lien), Latency, Links
+- Responsive, focus clavier visible, `prefers-reduced-motion` respecté
 
 ---
 
-## 5. Hors périmètre (v1)
+## 5. Hors périmètre
 
-- Parsing / lecture des playlists M3U
 - Lecteur vidéo intégré
 - Authentification utilisateur / comptes
-- Multi-check en masse (batch)
-- i18n / multi-langue
-- Analytics / tracking
+- i18n
+- Analytics
 
 ---
 
-## 6. Structure de projet (cible)
+## 6. Structure du projet
 
 ```
 xtream-checker/
 ├── app/
-│   ├── page.tsx              # Page principale
+│   ├── page.tsx                # Orchestration (check, bulk, historique)
 │   ├── layout.tsx
 │   └── api/
-│       └── check/
-│           └── route.ts      # Proxy CORS + logique vérification
+│       ├── check/route.ts      # Vérification + DNS + géoloc
+│       ├── catalog/route.ts    # Comptage catalogue en streaming
+│       └── probe/route.ts      # DNS + géoloc de 1 à 20 cibles
 ├── components/
-│   ├── checker-form.tsx      # Formulaire + parsing URL
-│   ├── result-card.tsx       # Affichage résultat + diagnostics réseau
-│   ├── network-stats.tsx     # Latence TCP, HTTP, IP, géoloc
-│   └── history-list.tsx      # Historique localStorage
+│   ├── check-form.tsx          # Formulaire 3 modes
+│   ├── result-view.tsx         # Verdict + abonnement + latence + serveur + catalogue + liens
+│   ├── latency-meter.tsx       # Compteur de latence
+│   ├── bulk-results.tsx
+│   ├── history-list.tsx
+│   ├── latency-tab.tsx
+│   ├── links-tab.tsx
+│   └── ui/                     # shadcn
 ├── lib/
-│   ├── parse-xtream-url.ts   # Parser URL tout-en-un
-│   ├── network-probe.ts      # DNS resolve, TCP latency, géoloc
-│   └── types.ts              # Types TypeScript partagés
-├── middleware.ts              # Rate limiting IP
-└── ...config files
+│   ├── xtream.ts               # Logique pure (URL, parsing, classification, stats)
+│   ├── latency-client.ts       # Mesure navigateur
+│   ├── api-client.ts
+│   ├── use-local-storage.ts
+│   ├── format.ts
+│   ├── types.ts
+│   └── server/net.ts           # DNS, géoloc, fetch avec timeout
+├── scripts/latency.mjs         # CLI
+├── tests/xtream.test.ts
+└── proxy.ts                    # Rate limiting
 ```
-
----
-
-## 7. Livrables
-
-- [ ] Repository GitHub public
-- [ ] Application déployée sur Vercel
-- [ ] README avec instructions de déploiement

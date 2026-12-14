@@ -6,7 +6,9 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "latency": "node --no-warnings scripts/latency.mjs",
+    "test": "node --no-warnings --test \"tests/*.test.ts\""
   },
   "dependencies": {
     "@base-ui/react": "^1.5.0",
